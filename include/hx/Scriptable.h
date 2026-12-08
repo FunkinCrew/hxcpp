@@ -41,6 +41,7 @@ inline void SetFloatAligned(void *inPtr, const Float &inValue)
    #ifdef HXCPP_ALIGN_FLOAT
    int *dest = (int *)inPtr;
    const int *src = (const int *)&inValue;
+   dest[0] = src[0];
    dest[1] = src[1];
    #else
    *(Float *)inPtr = inValue;
