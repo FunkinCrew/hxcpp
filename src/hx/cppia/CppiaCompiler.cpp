@@ -789,9 +789,15 @@ public:
             }
             break;
 
+         case jtAny:
+            if (inDest.position==jposRegister && inSrc.position==jposRegister)
+            {
+               emit_op1(SLJIT_MOV_P, inDest, inSrc);
+               break;
+            }
+            // fallthrough
          case jtVoid:
          case jtUnknown:
-         case jtAny:
             setError("Bad move target");
       }
    }
@@ -1304,6 +1310,14 @@ public:
    {
       move(sJitArg0,inArg0);
       emit_ijump(func,SLJIT_ARGS1V(P));
+   }
+
+   void callEntry(const JitVal &inFunction) HXCPP_OVERRIDE
+   {
+      makesNativeCalls = true;
+      move(sJitTemp1.as(jtPointer), inFunction);
+      move(sJitArg0, sJitCtx);
+      emit_ijump(sJitTemp1.star(jtPointer, offsetof(ScriptCallable,entry)), SLJIT_ARGS2V(P,P));
    }
 
    void callNative(void *func) HXCPP_OVERRIDE

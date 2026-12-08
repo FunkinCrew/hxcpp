@@ -44,6 +44,8 @@ ScriptCallable::ScriptCallable(CppiaStream &stream)
    hasDefaults = false;
    #ifdef CPPIA_JIT
    compiled = 0;
+   entry = cppiaInterpEntry;
+   argsEnd = sizeof(void *);
    #endif
    for(int a=0;a<argCount;a++)
    {
@@ -69,6 +71,8 @@ ScriptCallable::ScriptCallable(CppiaExpr *inBody) : CppiaDynamicExpr(inBody)
    data = 0;
    #ifdef CPPIA_JIT
    compiled = 0;
+   entry = cppiaInterpEntry;
+   argsEnd = sizeof(void *);
    #endif
 }
 
@@ -142,6 +146,8 @@ ScriptCallable::ScriptCallable(CppiaModule &inModule,ScriptNamedFunction *inFunc
    #ifdef CPPIA_JIT
    // magically already compiled for us
    compiled = inFunction->execute;
+   entry = (CppiaJitEntry)compiled;
+   argsEnd = sizeof(void *);
    #endif
 }
 
@@ -186,6 +192,12 @@ CppiaExpr *ScriptCallable::link(CppiaModule &inModule)
 
    stackSize = layout.size;
    inModule.layout = oldLayout;
+
+   #ifdef CPPIA_JIT
+   argsEnd = sizeof(void *);
+   for(int a=0;a<args.size();a++)
+      argsEnd += sTypeSize[args[a].argType];
+   #endif
 
    position.className = className;
    position.functionName = functionName;
@@ -358,7 +370,6 @@ void ScriptCallable::genArgs(CppiaCompiler *compiler, CppiaExpr *inThis, Express
                break;
             default: ;
          }
-         compiler->addFrame(var.argType);
       }
       else
       {
@@ -503,6 +514,27 @@ struct AutoFrame
       ctx->frame = frame;
    }
 };
+
+static void rethrowJitException(CppiaCtx *ctx)
+{
+   hx::Object *e = ctx->exception;
+   ctx->exception = 0;
+   throw Dynamic(e);
+}
+
+// Jitted code calling a function that is still interpreted. 'this' and the args are at ctx->frame.
+void SLJIT_FUNC cppiaInterpEntry(CppiaCtx *ctx, ScriptCallable *function)
+{
+   unsigned char *frame = ctx->frame;
+   unsigned char *pointer = ctx->pointer;
+   ctx->pointer = frame + function->argsEnd;
+   TRY_NATIVE
+   function->runFunction(ctx);
+   CATCH_NATIVE
+   ctx->breakContReturn = 0;
+   ctx->frame = frame;
+   ctx->pointer = pointer;
+}
 #endif
 
 
@@ -514,10 +546,13 @@ void ScriptCallable::runFunction(CppiaCtx *ctx)
    #ifdef CPPIA_JIT
    if (compiled)
    {
+      {
       AutoFrame frame(ctx);
-      //printf("Running compiled code...\n");
       compiled(ctx);
-      //printf("Done.\n");
+      }
+      // Jitted code reports a throw through the context. Nothing outside jitted code looks there.
+      if (ctx->exception)
+         rethrowJitException(ctx);
    }
    else
    #endif
@@ -549,10 +584,12 @@ void ScriptCallable::runFunctionClosure(CppiaCtx *ctx)
    #ifdef CPPIA_JIT
    if (compiled)
    {
+      {
       AutoFrame frame(ctx);
-      //printf("Running compiled code...\n");
       compiled(ctx);
-      //printf("Done.\n");
+      }
+      if (ctx->exception)
+         rethrowJitException(ctx);
    }
    else
    #endif
@@ -641,15 +678,46 @@ static void onReturn( CppiaCompiler *inCompiler, int stackSize )
 #endif
 
 
+static int sJitLog = -1;
+static const char *sJitOnly = 0;
+static const char *sJitSkip = 0;
+static bool jitLogEnabled()
+{
+   if (sJitLog<0)
+   {
+      sJitLog = getenv("HXCPP_CPPIA_JIT_LOG") ? 1 : 0;
+      sJitOnly = getenv("HXCPP_CPPIA_JIT_ONLY");
+      sJitSkip = getenv("HXCPP_CPPIA_JIT_SKIP");
+   }
+   return sJitLog>0;
+}
+
+static bool jitFilteredOut(const char *inClass, const char *inFunction)
+{
+   jitLogEnabled();
+   if (!sJitOnly && !sJitSkip)
+      return false;
+   std::string name = std::string(inClass ? inClass : "") + "." + (inFunction ? inFunction : "");
+   if (sJitOnly && name.find(sJitOnly)==std::string::npos)
+      return true;
+   if (sJitSkip && name.find(sJitSkip)!=std::string::npos)
+      return true;
+   return false;
+}
+
 void ScriptCallable::compile()
 {
-   if (!compiled && body)
+   if (!compiled && body && !jitFilteredOut(className,functionName))
    {
       int size = stackSize;
       #ifdef HXCPP_STACK_TRACE
       size += sizeof(StackFrame);
       #endif
       CppiaCompiler *compiler = CppiaCompiler::create(size);
+      CppiaFunc result = 0;
+
+      try
+      {
 
       // First pass calculates size...
       genDefaults(compiler);
@@ -680,9 +748,23 @@ void ScriptCallable::compile()
 
       body->genCode(compiler);
 
-      compiled = compiler->finishGeneration();
+      result = compiler->finishGeneration();
+
+      }
+      catch(const char *error)
+      {
+         result = 0;
+         if (jitLogEnabled())
+            printf("cppia jit: %s.%s (%s:%d) stays interpreted: %s\n", className, functionName, filename, line, error);
+      }
 
       delete compiler;
+
+      if (result)
+      {
+         compiled = result;
+         entry = (CppiaJitEntry)result;
+      }
    }
 }
 #endif
@@ -718,6 +800,7 @@ void ScriptCallable::deactivate()
    body = &sUnloadedBody;
    #ifdef CPPIA_JIT
    compiled = unloadedCompiled;
+   entry = (CppiaJitEntry)unloadedCompiled;
    #endif
 }
 
@@ -788,20 +871,20 @@ public:
          AutoFrame frame(ctx);
          function->compiled(ctx);
          }
-         if (!ctx->exception)
+         if (ctx->exception)
+            rethrowJitException(ctx);
+
+         switch(function->returnType)
          {
-            switch(function->returnType)
-            {
-               case etFloat:
-                  return ctx->getFloat();
-               case etInt:
-                  return ctx->getInt();
-               case etString:
-                  return ctx->getString();
-               case etObject:
-                  return ctx->getObject();
-               default: ;
-            }
+            case etFloat:
+               return ctx->getFloat();
+            case etInt:
+               return ctx->getInt();
+            case etString:
+               return ctx->getString();
+            case etObject:
+               return ctx->getObject();
+            default: ;
          }
          return null();
       }

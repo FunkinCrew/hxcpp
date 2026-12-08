@@ -91,7 +91,7 @@ CppiaStackVar *StackLayout::findVar(int inId)
 #ifdef CPPIA_JIT
 void CppiaExpr::genCode(CppiaCompiler *compiler, const JitVal &inDest,ExprType destType)
 {
-   compiler->trace(getName());
+   compiler->setError(getName());
 }
 
 JumpId CppiaExpr::genCompare(CppiaCompiler *compiler,bool inReverse,LabelId inLabel)
@@ -698,17 +698,7 @@ void genFunctionCall(ScriptCallable *function, CppiaCompiler *compiler,
       // Store new frame in context ...
       compiler->add( sJitCtxFrame, sJitFrame, JitVal(framePos) );
 
-      // Compiled yet
-      if (function->compiled)
-      {
-         compiler->call( JitVal( (void *)(function->compiled)), sJitCtx );
-      }
-      else
-      {
-         // Compiled later
-         compiler->move( sJitTemp1, JitVal((void *)&function->compiled) );
-         compiler->call( sJitTemp1.star(), sJitCtx );
-      }
+      compiler->callEntry( JitVal( (void *)function ) );
       compiler->setMaxPointer();
 
       genFunctionResult(compiler, inDest, destType, returnType, isBoolReturn);
@@ -746,8 +736,9 @@ struct CallFunExpr : public CppiaExpr
       //function = (ScriptCallable *)function->link(inModule);
       if (thisExpr)
          thisExpr = thisExpr->link(inModule);
-      returnType = inModule.types[ function->returnTypeId ]->expressionType;
-      isBoolReturn = inModule.types[ function->returnTypeId ]->haxeClass==ClassOf<bool>();
+      CppiaModule &owner = function->data ? *function->data : inModule;
+      returnType = owner.types[ function->returnTypeId ]->expressionType;
+      isBoolReturn = owner.types[ function->returnTypeId ]->haxeClass==ClassOf<bool>();
       return this;
    }
 
@@ -1479,8 +1470,12 @@ static void *SLJIT_FUNC runCreateInstance(CppiaCtx *ctx, CppiaClassInfo *info,  
 
 static void *SLJIT_FUNC allocHaxe(CppiaCtx *inCtx, CppiaClassInfo *inInfo )
 {
+   // Throws when the class was unloaded.
+   TRY_NATIVE
    Expressions empty;
    return inInfo->createInstance(inCtx,empty,false);
+   CATCH_NATIVE
+   return 0;
 }
 
 #endif
@@ -1619,25 +1614,31 @@ struct NewExpr : public CppiaDynamicExpr
          CppiaClassInfo *info = type->cppiaClass;
          // return info->createInstance(ctx,args);
 
-         #ifdef HXCPP_GC_NURSERY
-         if (info->dynamicFunctions.size()==0)
+         #if defined(HXCPP_GC_NURSERY) && !defined(HXCPP_TELEMETRY) && !defined(HXCPP_GC_CHECK_POINTER)
+         if (info->dynamicFunctions.size()==0 && (size_t)(info->haxeBase->mDataOffset + info->extraData) < 4096)
          {
             int size = info->haxeBase->mDataOffset + info->extraData;
             // sJitCtx = alloc
             // sJitReturnReg = alloc->spaceFirst - will be the result if all goes well
-            compiler->move(sJitReturnReg, sJitCtx.star(jtPointer, offsetof(hx::StackContext,spaceFirst) ) );
+            compiler->move(sJitReturnReg.as(jtPointer), sJitCtx.star(jtPointer, offsetof(hx::StackContext,spaceFirst) ) );
+
+            #ifdef HXCPP_ALIGN_ALLOC
+            compiler->bitOp(bitOpAnd, sJitTemp1.as(jtInt), sJitReturnReg.as(jtInt), (int)4);
+            compiler->add(sJitReturnReg.as(jtPointer), sJitReturnReg.as(jtPointer), sJitTemp1.as(jtPointer));
+            #endif
 
             // sJitTemp1 = end = spaceFirst + size + sizeof(int)
             compiler->add(sJitTemp1.as(jtPointer), sJitReturnReg.as(jtPointer), (int)(size + sizeof(int) ) );
 
-            JumpId inRange = compiler->compare(cmpP_LESS_EQUAL, sJitTemp1, sJitCtx.star(jtPointer, offsetof(hx::StackContext,spaceOversize) ) );
+            JumpId fits = compiler->compare(cmpP_LESS_EQUAL, sJitTemp1.as(jtPointer), sJitCtx.star(jtPointer, offsetof(hx::StackContext,spaceOversize) ) );
 
             // Not in range ...
                compiler->callNative((void *)allocHaxe, sJitCtx, (void *)info );
+               compiler->checkException();
 
                JumpId allocCallDone = compiler->jump();
             // In range
-               compiler->comeFrom(inRange);
+               compiler->comeFrom(fits);
 
                // alloc->spaceStart = end;
                compiler->move( sJitCtx.star(jtPointer, offsetof(hx::StackContext,spaceFirst)), sJitTemp1.as(jtPointer) );
@@ -1665,6 +1666,7 @@ struct NewExpr : public CppiaDynamicExpr
          #endif
          {
             compiler->callNative((void *)allocHaxe, sJitCtx, (void *)info );
+            compiler->checkException();
          }
 
          // Result is in sJitReturnReg
@@ -2344,8 +2346,8 @@ struct CallMemberVTable : public CppiaExpr
          JitTemp actualReturnType(compiler,jtInt);
          compiler->move(actualReturnType, sJitTemp1.star(jtInt, offsetof(ScriptCallable,returnType)) );
 
-         // vtable[slot].compiled
-         compiler->call(sJitTemp1.star(jtPointer, offsetof(ScriptCallable,compiled)),sJitCtx );
+         // vtable[slot].entry
+         compiler->callEntry(sJitTemp1);
          JumpId isEqual = compiler->compare(cmpI_EQUAL, actualReturnType, (int)returnType);
          // Must be int->Float
          if (returnType==etFloat)
@@ -2360,8 +2362,8 @@ struct CallMemberVTable : public CppiaExpr
       }
       else
       {
-         // vtable[slot].compiled
-         compiler->call(sJitTemp1.star(jtPointer, offsetof(ScriptCallable,compiled)),sJitCtx );
+         // vtable[slot].entry
+         compiler->callEntry(sJitTemp1);
       }
 
       genFunctionResult(compiler, inDest, destType, returnType, isBoolReturn);
@@ -3661,15 +3663,30 @@ struct MemReference : public CppiaExpr
         else
            compiler->convert( sJitTemp2.star(jtPointer,offset) ,getType(),inDest, destType );
      }
-     else if (REFMODE==locThis)
-     {
-        JitThisPos target(offset, isBoolInt() ? jtByte : getJitType(getType()) );
-        compiler->convert( target,getType(),inDest, destType, isBoolInt() );
-     }
      else
      {
-        JitFramePos target(offset, isBoolInt() ? jtByte : getJitType(getType()));
-        compiler->convert( target,getType(),inDest, destType, isBoolInt() );
+        bool narrow = sizeof(T)<4 && getType()==etInt;
+        JitType sourceType = !narrow ? getJitType(getType()) : sizeof(T)==1 ? jtByte : jtShort;
+        JitVal source = REFMODE==locThis ? (JitVal)JitThisPos(offset, sourceType) : (JitVal)JitFramePos(offset, sourceType);
+
+        if (!narrow)
+           compiler->convert( source,getType(),inDest, destType, isBoolInt() );
+        else if (inDest.valid())
+        {
+           if (destType==etInt && inDest.position==jposRegister)
+              compiler->move( inDest.as(jtInt), source );
+           else
+           {
+              // Callers do not expect a field read to change a register.
+              JitTemp saved(compiler, jtPointer);
+              JitTemp wide(compiler, jtInt);
+              compiler->move( saved, sJitTemp0.as(jtPointer) );
+              compiler->move( sJitTemp0.as(jtInt), source );
+              compiler->move( wide, sJitTemp0.as(jtInt) );
+              compiler->move( sJitTemp0.as(jtPointer), saved );
+              compiler->convert( wide, etInt, inDest, destType, isBoolInt() );
+           }
+        }
      }
    }
    #endif
@@ -3877,8 +3894,8 @@ void genSetter(CppiaCompiler *compiler, const JitVal &ioValue, ExprType exprType
       case aoDiv:
          if (exprType==etFloat)
          {
-            compiler->fdiv(ioValue, ioValue, sJitTempF0);
             inExpr->genCode(compiler, sJitTempF0, etFloat);
+            compiler->fdiv(ioValue, ioValue, sJitTempF0);
          }
          else
          {
@@ -3900,8 +3917,7 @@ void genSetter(CppiaCompiler *compiler, const JitVal &ioValue, ExprType exprType
       case aoUShr: genBitOpSet(compiler, bitOpUSR, ioValue, exprType, inExpr); break;
 
       default:
-         inExpr->genCode(compiler, sJitTemp2, etInt);
-         CPPIALOG("Gen setter %d\n", inOp);
+         compiler->setError("Unknown assign op");
    }
 }
 #endif
@@ -3945,7 +3961,6 @@ static void SLJIT_FUNC pushWriteBarrier(hx::StackContext *inCtx, hx::Object *inO
 // objVal - should not be sJitTemp1
 void genWriteBarrier(CppiaCompiler *compiler, JitReg objVal, JitVal valuePtr)
 {
-
    // unsigned char mark =  ((unsigned char *)(obj))[ HX_ENDIAN_MARK_ID_BYTE] != ctx->byteMarkId
    compiler->move(sJitTemp1, objVal.star(jtByte, HX_ENDIAN_MARK_ID_BYTE) );
    JumpId newMark = compiler->compare(cmpI_NOT_EQUAL,sJitTemp1,sJitCtx.star(jtInt, offsetof(hx::StackContext,byteMarkId)));
@@ -4135,7 +4150,7 @@ struct MemReferenceSetter : public CppiaExpr
             else
             {
                compiler->move( sJitTemp2,  JitVal( (void *)pointer ) );
-               compiler->move( tmpVal, sJitTemp2.star( targetType, offset ) );
+               compiler->move( tmpVal, sJitTemp2.star(targetType) );
                genSetter(compiler, tmpVal, getType(), op, value);
             }
 

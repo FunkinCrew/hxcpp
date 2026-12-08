@@ -157,10 +157,16 @@ public:
    #ifdef CPPIA_JIT
    static void SLJIT_FUNC setFloat(Array_obj<unsigned char> *inBuffer, int inAddr, double *inValue)
    {
-      if (sizeof(ARG2)==sizeof(float))
-         __hxcpp_memory_set_float(inBuffer,inAddr,*inValue);
-      else
-         __hxcpp_memory_set_double(inBuffer,inAddr,*inValue);
+      TRY_NATIVE
+      FUNC(inBuffer,inAddr,(ARG2)*inValue);
+      CATCH_NATIVE
+   }
+
+   static void SLJIT_FUNC setInt(Array_obj<unsigned char> *inBuffer, int inAddr, int inValue)
+   {
+      TRY_NATIVE
+      FUNC(inBuffer,inAddr,(ARG2)inValue);
+      CATCH_NATIVE
    }
 
    void genCode(CppiaCompiler *compiler, const JitVal &inDest,ExprType destType) HXCPP_OVERRIDE
@@ -171,10 +177,20 @@ public:
       JitTemp addr(compiler,jtInt);
       args[1]->genCode(compiler, addr, etInt);
 
-      JitTemp val(compiler,jtFloat);
-      args[2]->genCode(compiler, val, etFloat);
-
-      compiler->callNative( (void *)setFloat, obj, addr, val );
+      bool isInt = (ARG2)0.5 == (ARG2)0;
+      if (isInt)
+      {
+         JitTemp val(compiler,jtInt);
+         args[2]->genCode(compiler, val, etInt);
+         compiler->callNative( (void *)setInt, obj, addr, val );
+      }
+      else
+      {
+         JitTemp val(compiler,jtFloat);
+         args[2]->genCode(compiler, val, etFloat);
+         compiler->callNative( (void *)setFloat, obj, addr, val );
+      }
+      compiler->checkException();
    }
   #endif
 

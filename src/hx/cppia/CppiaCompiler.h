@@ -391,6 +391,7 @@ public:
    //virtual void call(CppiaFunc func, JitType inReturnType=jtVoid)=0;
    //virtual void call(const JitVal &inFunc, JitType inReturnType=jtVoid)=0;
    virtual void call(const JitVal &inFunc, const JitVal &inArg0)=0;
+   virtual void callEntry(const JitVal &inFunction)=0;
 
    virtual void callNative(void *func)=0;
    virtual void callNative(void *func, const JitVal &inArg0)=0;

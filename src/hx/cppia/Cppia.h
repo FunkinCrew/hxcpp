@@ -277,6 +277,12 @@ struct CppiaConst
 
 
 
+#ifdef CPPIA_JIT
+struct ScriptCallable;
+typedef void (SLJIT_FUNC *CppiaJitEntry)(CppiaCtx *inCtx, ScriptCallable *inFunction);
+void SLJIT_FUNC cppiaInterpEntry(CppiaCtx *ctx, ScriptCallable *function);
+#endif
+
 struct ScriptCallable : public CppiaDynamicExpr
 {
    int returnTypeId;
@@ -292,6 +298,8 @@ struct ScriptCallable : public CppiaDynamicExpr
    CppiaModule *data;
    #ifdef CPPIA_JIT
    CppiaFunc compiled;
+   CppiaJitEntry entry;
+   int argsEnd;
    #endif
 
    #ifdef HXCPP_STACK_SCRIPTABLE
